@@ -91,26 +91,36 @@ def send_reply(conn_id, chat_id, text):
     tg("sendMessage", business_connection_id=conn_id, chat_id=chat_id, text=full)
 
 
+GEMINI_MODELS = [GEMINI_MODEL, "gemini-2.0-flash", "gemini-flash-latest"]
+
+
 def ask_gemini(messages):
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        + GEMINI_MODEL + ":generateContent"
-    )
     body = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": messages,
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 600},
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1024},
     }
-    headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
-    try:
-        r = requests.post(url, json=body, headers=headers, timeout=60)
-        data = r.json()
-        parts = data["candidates"][0]["content"]["parts"]
-        text = "".join(p.get("text", "") for p in parts).strip()
-        return text or None
-    except Exception as e:
-        print("Gemini error:", e)
-        return None
+    headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY.strip()}
+    for model in GEMINI_MODELS:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            + model + ":generateContent"
+        )
+        try:
+            r = requests.post(url, json=body, headers=headers, timeout=60)
+            data = r.json()
+        except Exception as e:
+            print("Gemini request error (" + model + "):", e)
+            continue
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if text:
+                return text
+            print("Gemini empty reply (" + model + "):", str(data)[:300])
+        except Exception:
+            print("Gemini bad response (" + model + ") status", r.status_code, ":", str(data)[:400])
+    return None
 
 
 def handle_business_message(msg):
