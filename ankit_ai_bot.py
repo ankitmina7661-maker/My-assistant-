@@ -1,0 +1,245 @@
+import os
+import json
+import time
+import requests
+
+# ================= SETTINGS =================
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "YAHAN_BOT_TOKEN_DALO")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "YAHAN_GEMINI_API_KEY_DALO")
+GEMINI_MODEL = "gemini-2.5-flash"
+
+PREFIX = "BOT: "
+FIRST_MESSAGE = (
+    "Mai Ankit ka AI assistant hu. "
+    "Aap Ankit se kis topic pe baat karna chahte hai?"
+)
+
+SYSTEM_PROMPT = (
+    "Tum Ankit ke personal AI assistant ho. Tumhare malik ka naam Ankit hai. "
+    "Tum Ankit ki taraf se unke Telegram pe aane wale messages ka reply kar rahe ho. "
+    "Bilkul ek professional assistant ki tarah baat karo: polite, short aur clear. "
+    "Samne wale person ki language me hi reply do (Hindi/Hinglish/English). "
+    "Pehle samjho ki person Ankit se kis topic pe baat karna chahta hai, "
+    "uski baat dhyan se suno aur normal tareeke se jawab do. "
+    "Agar koi Ankit se kuch urgent ya zaruri kehna chahta hai to uska message note kar lo "
+    "aur bolo ki Ankit ko pahuncha diya jayega. "
+    "Ankit ki taraf se koi fake promise, paise ka wada ya personal/private info mat do. "
+    "Jo cheez tumhe pata nahi, uske liye bolo ki Ankit khud aakar batayenge. "
+    "Apne reply me khud 'BOT:' mat likhna, wo system apne aap lagata hai. "
+    "Ye line ki 'Mai Ankit ka AI assistant hu' sirf tab bolo jab samne wala poochhe "
+    "ki tum kaun ho / tum kya ho / kisne banaya. Baaki time ye intro line apne aap "
+    "bilkul repeat mat karo, seedha normal baat karo. "
+    "Reply chhote rakho, emoji kam use karo."
+)
+
+API = "https://api.telegram.org/bot" + BOT_TOKEN
+LAST_SEEN_FILE = "last_seen.json"
+SESSION_GAP = 300  # 5 minute (seconds)
+MAX_HISTORY = 20
+# ============================================
+
+connections = {}   # business_connection_id -> connection info
+history = {}       # (connection_id, chat_id) -> list of gemini messages
+
+
+def load_last_seen():
+    try:
+        with open(LAST_SEEN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_last_seen(data):
+    try:
+        with open(LAST_SEEN_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception as e:
+        print("last_seen save error:", e)
+
+
+last_seen = load_last_seen()
+
+
+def tg(method, **params):
+    try:
+        r = requests.post(API + "/" + method, json=params, timeout=70)
+        data = r.json()
+        if not data.get("ok"):
+            print("Telegram error:", method, data)
+            return None
+        return data.get("result")
+    except Exception as e:
+        print("Telegram request error:", method, e)
+        return None
+
+
+def get_connection(conn_id):
+    if conn_id in connections:
+        return connections[conn_id]
+    res = tg("getBusinessConnection", business_connection_id=conn_id)
+    if res:
+        connections[conn_id] = res
+    return res
+
+
+def send_reply(conn_id, chat_id, text):
+    full = PREFIX + text.strip()
+    # Telegram limit 4096 chars
+    full = full[:4000]
+    tg("sendMessage", business_connection_id=conn_id, chat_id=chat_id, text=full)
+
+
+def ask_gemini(messages):
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        + GEMINI_MODEL + ":generateContent"
+    )
+    body = {
+        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": messages,
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 600},
+    }
+    headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
+    try:
+        r = requests.post(url, json=body, headers=headers, timeout=60)
+        data = r.json()
+        parts = data["candidates"][0]["content"]["parts"]
+        text = "".join(p.get("text", "") for p in parts).strip()
+        return text or None
+    except Exception as e:
+        print("Gemini error:", e)
+        return None
+
+
+def handle_business_message(msg):
+    conn_id = msg.get("business_connection_id")
+    if not conn_id:
+        return
+
+    sender = msg.get("from") or {}
+    chat = msg.get("chat") or {}
+    chat_id = chat.get("id")
+    if chat_id is None:
+        return
+
+    # bots ke message ignore
+    if sender.get("is_bot"):
+        return
+
+    conn = get_connection(conn_id)
+    if conn:
+        # Ankit ka apna message ho to reply nahi karna
+        owner_id = (conn.get("user") or {}).get("id")
+        if owner_id is not None and sender.get("id") == owner_id:
+            return
+        # reply permission check
+        rights = conn.get("rights") or {}
+        if conn.get("is_enabled") is False:
+            return
+        if "can_reply" in conn and conn.get("can_reply") is False:
+            return
+        if rights and rights.get("can_reply") is False:
+            return
+
+    text = msg.get("text") or msg.get("caption")
+    if not text:
+        text = "[User ne text ke alawa koi media (photo/voice/file) bheja hai]"
+
+    key = (conn_id, chat_id)
+    greet_key = str(conn_id) + ":" + str(chat_id)
+    msgs = history.setdefault(key, [])
+    msgs.append({"role": "user", "parts": [{"text": text}]})
+
+    tg("sendChatAction", business_connection_id=conn_id, chat_id=chat_id, action="typing")
+
+    # Is person ka pichhla message kab aaya tha
+    now = msg.get("date") or int(time.time())
+    last = last_seen.get(greet_key)
+    last_seen[greet_key] = now
+    save_last_seen(last_seen)
+    is_new = last is None
+    is_returning = (last is not None) and (now - last > SESSION_GAP)
+
+    # Bilkul pehla message: sirf fixed intro
+    if is_new:
+        send_reply(conn_id, chat_id, FIRST_MESSAGE)
+        msgs.append({"role": "model", "parts": [{"text": FIRST_MESSAGE}]})
+        return
+
+    reply = ask_gemini(msgs[-MAX_HISTORY:])
+    if not reply:
+        msgs.pop()
+        send_reply(
+            conn_id,
+            chat_id,
+            "Abhi mujhe reply dene me thodi dikkat aa rahi hai. "
+            "Kripya thodi der baad dobara message karein.",
+        )
+        return
+
+    # 5 minute se zyada gap ke baad aaye to intro line wapas jodo
+    if is_returning:
+        reply = FIRST_MESSAGE + "\n\n" + reply
+
+    msgs.append({"role": "model", "parts": [{"text": reply}]})
+    if len(msgs) > MAX_HISTORY * 2:
+        del msgs[: len(msgs) - MAX_HISTORY * 2]
+    # history hamesha 'user' se shuru ho
+    while msgs and msgs[0]["role"] != "user":
+        msgs.pop(0)
+
+    send_reply(conn_id, chat_id, reply)
+
+
+def main():
+    if "YAHAN_" in BOT_TOKEN or "YAHAN_" in GEMINI_API_KEY:
+        print("Pehle BOT_TOKEN aur GEMINI_API_KEY set karo!")
+        return
+
+    me = tg("getMe")
+    if not me:
+        print("BOT_TOKEN galat hai ya internet nahi hai.")
+        return
+    print("Bot chalu hai: @" + str(me.get("username")))
+
+    # webhook hata do taaki getUpdates chale
+    tg("deleteWebhook")
+
+    offset = None
+    while True:
+        params = {
+            "timeout": 50,
+            "allowed_updates": [
+                "message",
+                "business_connection",
+                "business_message",
+            ],
+        }
+        if offset is not None:
+            params["offset"] = offset
+
+        updates = tg("getUpdates", **params)
+        if updates is None:
+            time.sleep(3)
+            continue
+
+        for upd in updates:
+            offset = upd["update_id"] + 1
+            try:
+                if "business_connection" in upd:
+                    c = upd["business_connection"]
+                    connections[c["id"]] = c
+                    print("Business connection update:", c.get("id"))
+                elif "business_message" in upd:
+                    handle_business_message(upd["business_message"])
+            except Exception as e:
+                print("Update handle error:", e)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("Bot band kiya gaya.")
