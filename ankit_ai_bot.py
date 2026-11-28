@@ -1,7 +1,16 @@
 import os
+import sys
 import json
 import time
+import threading
 import requests
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)  # logs turant dikhein
+except Exception:
+    pass
+
 
 # ================= SETTINGS =================
 def env_first(names, default):
@@ -14,7 +23,7 @@ def env_first(names, default):
 
 BOT_TOKEN = env_first(["BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN", "TOKEN"], "YAHAN_BOT_TOKEN_DALO")
 GEMINI_API_KEY = env_first(["GEMINI_API_KEY", "GOOGLE_API_KEY"], "YAHAN_GEMINI_API_KEY_DALO")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = env_first(["GEMINI_MODEL"], "gemini-3.8-flash")
 
 PREFIX = "BOT: "
 FIRST_MESSAGE = (
@@ -42,14 +51,17 @@ SYSTEM_PROMPT = (
 
 API = "https://api.telegram.org/bot" + BOT_TOKEN
 LAST_SEEN_FILE = "last_seen.json"
-SESSION_GAP = 300  # 5 minute (seconds)
+SESSION_GAP = 300      # 5 minute (seconds)
 MAX_HISTORY = 20
+HEDGE_DELAY = 8        # itne second me jawab na aaye to agla model bhi saath me chalu
+TOTAL_TIMEOUT = 70     # ek jawab ke liye max wait (seconds)
 # ============================================
 
 connections = {}   # business_connection_id -> connection info
 history = {}       # (connection_id, chat_id) -> list of gemini messages
 
 
+# ---------- last seen (5 minute wali logic ke liye) ----------
 def load_last_seen():
     try:
         with open(LAST_SEEN_FILE, "r", encoding="utf-8") as f:
@@ -70,12 +82,13 @@ def save_last_seen(data):
 last_seen = load_last_seen()
 
 
+# ---------- Telegram ----------
 def tg(method, **params):
     try:
         r = requests.post(API + "/" + method, json=params, timeout=70)
         data = r.json()
         if not data.get("ok"):
-            print("Telegram error:", method, data)
+            print("Telegram error:", method, str(data)[:300])
             return None
         return data.get("result")
     except Exception as e:
@@ -93,24 +106,30 @@ def get_connection(conn_id):
 
 
 def send_reply(conn_id, chat_id, text):
-    full = PREFIX + text.strip()
-    # Telegram limit 4096 chars
-    full = full[:4000]
-    tg("sendMessage", business_connection_id=conn_id, chat_id=chat_id, text=full)
+    full = (PREFIX + text.strip())[:4000]  # Telegram limit 4096
+    res = tg("sendMessage", business_connection_id=conn_id, chat_id=chat_id, text=full)
+    if res is None:
+        print("Message bhejna fail hua (chat_id=%s)" % chat_id)
 
 
-GEMINI_MODELS = [GEMINI_MODEL, "gemini-flash-latest", "gemini-flash-lite-latest"]
+# ---------- Gemini ----------
+PRIORITY = []
+for _m in [GEMINI_MODEL, "gemini-flash-latest", "gemini-3.7-flash", "gemini-3.6-flash",
+           "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-2.5-flash"]:
+    if _m not in PRIORITY:
+        PRIORITY.append(_m)
+LAST_RESORT = "gemini-flash-lite-latest"
+GEMINI_MODELS = PRIORITY + [LAST_RESORT]
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/"
-SKIP_WORDS = ("lite", "image", "tts", "live", "audio", "embed", "vision",
-              "robotics", "computer", "learnlm", "gemma", "aqa", "imagen", "veo")
 
 
 def discover_models():
-    """Google se available flash models ki list lo aur chain me jod do."""
+    """Google se available models ki list lo, sirf wahi use karo jo key par available hai."""
+    global GEMINI_MODELS
     try:
         r = requests.get(
-            GEMINI_BASE + "models?pageSize=100",
-            headers={"x-goog-api-key": GEMINI_API_KEY.strip()},
+            GEMINI_BASE + "models?pageSize=200",
+            headers={"x-goog-api-key": GEMINI_API_KEY},
             timeout=(10, 20),
         )
         data = r.json()
@@ -118,15 +137,15 @@ def discover_models():
         for m in data.get("models", []):
             name = str(m.get("name", "")).replace("models/", "")
             methods = m.get("supportedGenerationMethods") or []
-            if "generateContent" in methods and "flash" in name:
-                if not any(w in name for w in SKIP_WORDS):
-                    found.append(name)
-        print("Available flash models:", found)
-        for name in found:
-            if name not in GEMINI_MODELS and len(GEMINI_MODELS) < 5:
-                GEMINI_MODELS.append(name)
+            if "generateContent" in methods:
+                found.append(name)
+        print("Available flash models:", [f for f in found if "flash" in f])
+        avail = [m for m in PRIORITY if m in found]
+        if avail:
+            GEMINI_MODELS = avail + [LAST_RESORT]
     except Exception as e:
         print("Model list error:", e)
+    print("Models in use:", GEMINI_MODELS)
 
 
 def extract_text(data):
@@ -137,36 +156,91 @@ def extract_text(data):
         return ""
 
 
+def call_model(model, messages):
+    """Ek model se jawab lo. Text ya '' return karta hai."""
+    headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
+    url = GEMINI_BASE + "models/" + model + ":generateContent"
+    # variant 0: thinking kam (fast); variant 1: normal (agar model thinking-off na mane)
+    for variant in (0, 1):
+        gen_cfg = {"temperature": 0.7, "maxOutputTokens": 2048}
+        if variant == 0:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        body = {
+            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "contents": messages,
+            "generationConfig": gen_cfg,
+        }
+        try:
+            r = requests.post(url, json=body, headers=headers, timeout=(10, 40))
+            data = r.json()
+        except Exception as e:
+            print("Gemini request error (" + model + "):", e)
+            return ""
+        text = extract_text(data)
+        if text:
+            return text
+        print("Gemini bad response (" + model + ") status", r.status_code, ":", str(data)[:300])
+        if r.status_code == 400 and variant == 0:
+            continue
+        return ""
+    return ""
+
+
 def ask_gemini(messages):
-    headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY.strip()}
-    for model in GEMINI_MODELS[:5]:
-        url = GEMINI_BASE + "models/" + model + ":generateContent"
-        # variant 0: thinking band (fast), variant 1: normal (agar model thinking-off na mane)
-        for variant in (0, 1):
-            gen_cfg = {"temperature": 0.7, "maxOutputTokens": 2048}
-            if variant == 0:
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-            body = {
-                "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                "contents": messages,
-                "generationConfig": gen_cfg,
-            }
-            try:
-                r = requests.post(url, json=body, headers=headers, timeout=(10, 30))
-                data = r.json()
-            except Exception as e:
-                print("Gemini request error (" + model + "):", e)
-                break  # next model
-            text = extract_text(data)
-            if text:
-                return text
-            print("Gemini bad response (" + model + ") status", r.status_code, ":", str(data)[:400])
-            if r.status_code == 400 and variant == 0:
-                continue  # bina thinking config ke dobara try
-            if r.status_code in (429, 500, 503):
-                time.sleep(2)
-            break  # next model
-    return None
+    """Models ko ek-ek karke shuru karta hai. Agar koi HEDGE_DELAY me jawab na de to
+    agla model bhi saath me chalu ho jata hai. Jo pehle sahi jawab de wahi use hota hai."""
+    models = list(GEMINI_MODELS)
+    ex = ThreadPoolExecutor(max_workers=max(1, len(models)))
+    names = {}
+    pending = set()
+    nxt = 0
+    result = None
+    deadline = time.time() + TOTAL_TIMEOUT
+    try:
+        while True:
+            if nxt < len(models):
+                f = ex.submit(call_model, models[nxt], messages)
+                names[f] = models[nxt]
+                pending.add(f)
+                nxt += 1
+            if not pending:
+                break
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                print("Gemini total timeout")
+                break
+            done, pending = wait(pending, timeout=min(HEDGE_DELAY, remaining), return_when=FIRST_COMPLETED)
+            for f in done:
+                try:
+                    text = f.result()
+                except Exception as e:
+                    print("Gemini thread error:", e)
+                    text = ""
+                if text and result is None:
+                    print("Gemini answered via", names[f])
+                    result = text
+            if result is not None:
+                break
+    finally:
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+    return result
+
+
+def startup_gemini_test():
+    t0 = time.time()
+    test = ask_gemini([{"role": "user", "parts": [{"text": "Say hi in one short line."}]}])
+    print("Gemini test:", "OK" if test else "FAILED", "(%.1fs)" % (time.time() - t0))
+
+
+# ---------- main message logic ----------
+def history_for_gemini(msgs):
+    part = msgs[-MAX_HISTORY:]
+    while part and part[0]["role"] != "user":
+        part = part[1:]
+    return part
 
 
 def handle_business_message(msg):
@@ -191,22 +265,20 @@ def handle_business_message(msg):
 
     conn = get_connection(conn_id)
     if conn:
-        # Ankit ka apna message ho to reply nahi karna
-        owner_id = (conn.get("user") or {}).get("id")
-        if owner_id is not None and sender.get("id") == owner_id:
-            return
-        # reply permission check
-        rights = conn.get("rights") or {}
         if conn.get("is_enabled") is False:
+            print("Skip: business connection disabled")
             return
-        if "can_reply" in conn and conn.get("can_reply") is False:
-            return
-        if rights and rights.get("can_reply") is False:
+        rights = conn.get("rights") or {}
+        if ("can_reply" in conn and conn.get("can_reply") is False) or (
+            rights and rights.get("can_reply") is False
+        ):
+            print("Skip: bot ko reply ki permission nahi hai (Chat Automation me permission do)")
             return
 
     text = msg.get("text") or msg.get("caption")
     if not text:
         text = "[User ne text ke alawa koi media (photo/voice/file) bheja hai]"
+    print("Incoming from %s: %s" % (chat_id, text[:60].replace("\n", " ")))
 
     key = (conn_id, chat_id)
     greet_key = str(conn_id) + ":" + str(chat_id)
@@ -229,7 +301,7 @@ def handle_business_message(msg):
         msgs.append({"role": "model", "parts": [{"text": FIRST_MESSAGE}]})
         return
 
-    reply = ask_gemini(msgs[-MAX_HISTORY:])
+    reply = ask_gemini(history_for_gemini(msgs))
     if not reply:
         msgs.pop()
         send_reply(
@@ -253,7 +325,6 @@ def handle_business_message(msg):
     msgs.append({"role": "model", "parts": [{"text": reply}]})
     if len(msgs) > MAX_HISTORY * 2:
         del msgs[: len(msgs) - MAX_HISTORY * 2]
-    # history hamesha 'user' se shuru ho
     while msgs and msgs[0]["role"] != "user":
         msgs.pop(0)
 
@@ -274,21 +345,21 @@ def main():
     # webhook hata do taaki getUpdates chale
     tg("deleteWebhook")
 
-    # Gemini check (startup par ek chhota test, result logs me dikhega)
-    discover_models()
-    t0 = time.time()
-    test = ask_gemini([{"role": "user", "parts": [{"text": "Say hi in one short line."}]}])
-    print("Gemini test:", "OK" if test else "FAILED", "(%.1fs)" % (time.time() - t0))
+    # Gemini ki jaanch background me (bot ko rokti nahi)
+    def _startup():
+        try:
+            discover_models()
+            startup_gemini_test()
+        except Exception as e:
+            print("Startup check error:", e)
+
+    threading.Thread(target=_startup, daemon=True).start()
 
     offset = None
     while True:
         params = {
             "timeout": 50,
-            "allowed_updates": [
-                "message",
-                "business_connection",
-                "business_message",
-            ],
+            "allowed_updates": ["message", "business_connection", "business_message"],
         }
         if offset is not None:
             params["offset"] = offset
