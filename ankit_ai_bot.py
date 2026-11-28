@@ -4,9 +4,17 @@ import time
 import requests
 
 # ================= SETTINGS =================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "YAHAN_BOT_TOKEN_DALO")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "YAHAN_GEMINI_API_KEY_DALO")
-GEMINI_MODEL = "gemini-2.5-flash"
+def env_first(names, default):
+    for n in names:
+        v = os.environ.get(n)
+        if v and v.strip():
+            return v.strip().strip('"').strip("'")
+    return default
+
+
+BOT_TOKEN = env_first(["BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN", "TOKEN"], "YAHAN_BOT_TOKEN_DALO")
+GEMINI_API_KEY = env_first(["GEMINI_API_KEY", "GOOGLE_API_KEY"], "YAHAN_GEMINI_API_KEY_DALO")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 
 PREFIX = "BOT: "
 FIRST_MESSAGE = (
@@ -91,14 +99,14 @@ def send_reply(conn_id, chat_id, text):
     tg("sendMessage", business_connection_id=conn_id, chat_id=chat_id, text=full)
 
 
-GEMINI_MODELS = [GEMINI_MODEL, "gemini-2.0-flash", "gemini-flash-latest"]
+GEMINI_MODELS = [GEMINI_MODEL, "gemini-flash-latest"]
 
 
 def ask_gemini(messages):
     body = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": messages,
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1024},
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
     }
     headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY.strip()}
     for model in GEMINI_MODELS:
@@ -106,20 +114,28 @@ def ask_gemini(messages):
             "https://generativelanguage.googleapis.com/v1beta/models/"
             + model + ":generateContent"
         )
-        try:
-            r = requests.post(url, json=body, headers=headers, timeout=60)
-            data = r.json()
-        except Exception as e:
-            print("Gemini request error (" + model + "):", e)
-            continue
-        try:
-            parts = data["candidates"][0]["content"]["parts"]
-            text = "".join(p.get("text", "") for p in parts).strip()
-            if text:
-                return text
-            print("Gemini empty reply (" + model + "):", str(data)[:300])
-        except Exception:
-            print("Gemini bad response (" + model + ") status", r.status_code, ":", str(data)[:400])
+        for attempt in range(3):
+            try:
+                r = requests.post(url, json=body, headers=headers, timeout=60)
+                data = r.json()
+            except Exception as e:
+                print("Gemini request error (" + model + "):", e)
+                time.sleep(2)
+                continue
+            try:
+                parts = data["candidates"][0]["content"]["parts"]
+                text = "".join(p.get("text", "") for p in parts).strip()
+                if text:
+                    return text
+                print("Gemini empty reply (" + model + "):", str(data)[:300])
+                break
+            except Exception:
+                print("Gemini bad response (" + model + ") status", r.status_code, ":", str(data)[:400])
+                # server busy / rate limit: thoda ruk ke dobara try
+                if r.status_code in (429, 500, 503):
+                    time.sleep(3)
+                    continue
+                break
     return None
 
 
@@ -136,6 +152,11 @@ def handle_business_message(msg):
 
     # bots ke message ignore
     if sender.get("is_bot"):
+        return
+
+    # Private chat me samne wale person ka id == chat id hota hai.
+    # Ankit ke apne (ya bot ke bheje) messages ka reply kabhi nahi dena.
+    if sender.get("id") is None or sender.get("id") != chat_id:
         return
 
     conn = get_connection(conn_id)
@@ -188,6 +209,12 @@ def handle_business_message(msg):
             "Kripya thodi der baad dobara message karein.",
         )
         return
+
+    # Gemini ne agar khud "BOT:" likha ho to hata do
+    while reply.upper().startswith("BOT:"):
+        reply = reply[4:].strip()
+    if not reply:
+        reply = "Ji, boliye."
 
     # 5 minute se zyada gap ke baad aaye to intro line wapas jodo
     if is_returning:
