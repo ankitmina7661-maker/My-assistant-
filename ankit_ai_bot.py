@@ -99,43 +99,73 @@ def send_reply(conn_id, chat_id, text):
     tg("sendMessage", business_connection_id=conn_id, chat_id=chat_id, text=full)
 
 
-GEMINI_MODELS = [GEMINI_MODEL, "gemini-flash-latest"]
+GEMINI_MODELS = [GEMINI_MODEL, "gemini-flash-latest", "gemini-flash-lite-latest"]
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/"
+SKIP_WORDS = ("lite", "image", "tts", "live", "audio", "embed", "vision",
+              "robotics", "computer", "learnlm", "gemma", "aqa", "imagen", "veo")
+
+
+def discover_models():
+    """Google se available flash models ki list lo aur chain me jod do."""
+    try:
+        r = requests.get(
+            GEMINI_BASE + "models?pageSize=100",
+            headers={"x-goog-api-key": GEMINI_API_KEY.strip()},
+            timeout=(10, 20),
+        )
+        data = r.json()
+        found = []
+        for m in data.get("models", []):
+            name = str(m.get("name", "")).replace("models/", "")
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" in methods and "flash" in name:
+                if not any(w in name for w in SKIP_WORDS):
+                    found.append(name)
+        print("Available flash models:", found)
+        for name in found:
+            if name not in GEMINI_MODELS and len(GEMINI_MODELS) < 5:
+                GEMINI_MODELS.append(name)
+    except Exception as e:
+        print("Model list error:", e)
+
+
+def extract_text(data):
+    try:
+        parts = data["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts).strip()
+    except Exception:
+        return ""
 
 
 def ask_gemini(messages):
-    body = {
-        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-        "contents": messages,
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
-    }
     headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY.strip()}
-    for model in GEMINI_MODELS:
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            + model + ":generateContent"
-        )
-        for attempt in range(3):
+    for model in GEMINI_MODELS[:5]:
+        url = GEMINI_BASE + "models/" + model + ":generateContent"
+        # variant 0: thinking band (fast), variant 1: normal (agar model thinking-off na mane)
+        for variant in (0, 1):
+            gen_cfg = {"temperature": 0.7, "maxOutputTokens": 2048}
+            if variant == 0:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            body = {
+                "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                "contents": messages,
+                "generationConfig": gen_cfg,
+            }
             try:
-                r = requests.post(url, json=body, headers=headers, timeout=60)
+                r = requests.post(url, json=body, headers=headers, timeout=(10, 30))
                 data = r.json()
             except Exception as e:
                 print("Gemini request error (" + model + "):", e)
+                break  # next model
+            text = extract_text(data)
+            if text:
+                return text
+            print("Gemini bad response (" + model + ") status", r.status_code, ":", str(data)[:400])
+            if r.status_code == 400 and variant == 0:
+                continue  # bina thinking config ke dobara try
+            if r.status_code in (429, 500, 503):
                 time.sleep(2)
-                continue
-            try:
-                parts = data["candidates"][0]["content"]["parts"]
-                text = "".join(p.get("text", "") for p in parts).strip()
-                if text:
-                    return text
-                print("Gemini empty reply (" + model + "):", str(data)[:300])
-                break
-            except Exception:
-                print("Gemini bad response (" + model + ") status", r.status_code, ":", str(data)[:400])
-                # server busy / rate limit: thoda ruk ke dobara try
-                if r.status_code in (429, 500, 503):
-                    time.sleep(3)
-                    continue
-                break
+            break  # next model
     return None
 
 
@@ -243,6 +273,12 @@ def main():
 
     # webhook hata do taaki getUpdates chale
     tg("deleteWebhook")
+
+    # Gemini check (startup par ek chhota test, result logs me dikhega)
+    discover_models()
+    t0 = time.time()
+    test = ask_gemini([{"role": "user", "parts": [{"text": "Say hi in one short line."}]}])
+    print("Gemini test:", "OK" if test else "FAILED", "(%.1fs)" % (time.time() - t0))
 
     offset = None
     while True:
