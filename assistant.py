@@ -597,6 +597,12 @@ class Assistant:
                 )
             except Exception as e:  # noqa: BLE001
                 s = str(e)
+                # FIX: a DAILY quota limit will not recover in seconds, so do not retry.
+                if "429" in s and ("PerDay" in s or "requests per day" in s.lower()):
+                    raise ToolError(
+                        "Gemini's daily quota is used up for this model. Change "
+                        "GEMINI_MODEL or GEMINI_API_KEY (new project), or try again later."
+                    )
                 transient = any(
                     k in s
                     for k in (
@@ -1092,8 +1098,9 @@ class Assistant:
                         {"error": err} if err
                         else {"error": "Not executed because another action in the same step failed."}
                     )
+                    # FIX: removed id=c.id (not supported by the installed google-genai)
                     parts.append(
-                        t.Part.from_function_response(name=c.name, response=resp_dict, id=c.id)
+                        t.Part.from_function_response(name=c.name, response=resp_dict)
                     )
             else:
                 for c in calls:
@@ -1104,8 +1111,9 @@ class Assistant:
                         }
                     else:
                         res = await self.run_read_tool(c.name, dict(c.args or {}))
+                    # FIX: removed id=c.id (not supported by the installed google-genai)
                     parts.append(
-                        t.Part.from_function_response(name=c.name, response=res, id=c.id)
+                        t.Part.from_function_response(name=c.name, response=res)
                     )
             contents.append(t.Content(role="user", parts=parts))
         return "That took too many steps. Please ask for something smaller."
@@ -1124,6 +1132,13 @@ class Assistant:
         async with self.lock:
             try:
                 await self.handle(msg, raw)
+            except ToolError as e:
+                # Clean, friendly message (for example: daily quota used up)
+                log.warning("Handler stopped: %s", str(e)[:200])
+                try:
+                    await self.say("⚠️ " + str(e))
+                except Exception:  # noqa: BLE001
+                    pass
             except Exception as e:  # noqa: BLE001
                 log.exception("handler error")
                 try:
