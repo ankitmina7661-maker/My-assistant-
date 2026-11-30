@@ -2,8 +2,9 @@
 """
 Telegram AI Assistant (आपके पर्सनल अकाउंट से चलने वाला)
 
-कमांड कहाँ देनी है: टेलीग्राम में अपने "Saved Messages" चैट में टेक्स्ट या वॉइस मैसेज भेजिए।
-असिस्टेंट वहीं जवाब देगा। किसी और की कमांड नहीं मानेगा।
+कमांड कहाँ देनी है: अपने कंट्रोल-बॉट (BotFather से बना नया बॉट) की चैट में टेक्स्ट या वॉइस भेजिए।
+बॉट वहीं जवाब देगा, और काम आपके पर्सनल अकाउंट से होगा। सिर्फ आपकी (मालिक की) कमांड मानेगा,
+किसी और का मैसेज चुपचाप अनदेखा कर देगा। Saved Messages का इस्तेमाल नहीं होता।
 
 चलाने के दो तरीके:
   1) पहली बार लॉगिन (सिर्फ एक बार, टर्मिनल में):   python assistant.py login
@@ -13,6 +14,7 @@ Telegram AI Assistant (आपके पर्सनल अकाउंट से
 ज़रूरी environment variables:
   TG_API_ID, TG_API_HASH   -> my.telegram.org से
   TG_SESSION               -> login कमांड से मिली string
+  BOT_TOKEN                -> @BotFather से बनाए गए NAYE कंट्रोल-बॉट का टोकन
   GEMINI_API_KEY           -> aistudio.google.com से (फ्री)
 
 वैकल्पिक:
@@ -51,7 +53,6 @@ def env_int(name, default):
         return default
 
 
-BOT_MARK = "🤖"
 TZ_MIN = env_int("TZ_OFFSET_MINUTES", 330)
 TZ = timezone(timedelta(minutes=TZ_MIN))
 MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.8-flash"
@@ -91,7 +92,7 @@ WRITE_TOOLS = {
 }
 
 HELP_TEXT = (
-    "मैं आपका टेलीग्राम असिस्टेंट हूँ। यहाँ (Saved Messages में) टेक्स्ट या वॉइस से बोलिए:\n"
+    "मैं आपका टेलीग्राम असिस्टेंट हूँ। यहाँ इस बॉट की चैट में टेक्स्ट या वॉइस से बोलिए:\n"
     "• \"आज सभी ग्रुप्स की समरी दो\"\n"
     "• \"किसी ग्रुप में मेरे बारे में बात हुई क्या?\"\n"
     "• \"ग्रुप्स में कुछ इम्पोर्टेंट आया क्या?\"\n"
@@ -473,7 +474,7 @@ def system_prompt():
     now = datetime.now(TZ).strftime("%Y-%m-%d %H:%M (%A)")
     return (
         "You are a personal assistant that controls the owner's Telegram account through tools. "
-        "The owner talks to you from their own 'Saved Messages' chat. The owner's name is %s.\n"
+        "The owner talks to you through a private Telegram bot chat. The owner's name is %s.\n"
         "Current local time: %s (UTC offset %d minutes).\n"
         "Rules:\n"
         "- Reply in Hindi (Devanagari) unless the owner clearly writes in another language. "
@@ -531,8 +532,10 @@ def start_health_server():
 # मुख्य असिस्टेंट
 # ----------------------------------------------------------------------------
 class Assistant:
-    def __init__(self, client, gclient, gtypes, me):
-        self.client = client
+    def __init__(self, client, bot, gclient, gtypes, me):
+        self.client = client  # आपका पर्सनल अकाउंट (काम यही करता है)
+        self.bot = bot  # कंट्रोल-बॉट (सिर्फ बातचीत के लिए)
+        self.peer = None  # मालिक की चैट जिसमें बॉट जवाब भेजेगा
         self.g = gclient
         self.t = gtypes
         self.me = me
@@ -545,9 +548,11 @@ class Assistant:
 
     # ---------- टेलीग्राम में जवाब भेजना ----------
     async def say(self, text):
+        if self.peer is None:
+            raise RuntimeError("बॉट की चैट अभी नहीं खुली: बॉट में /start भेजिए")
         body = (text or "").strip() or "(खाली जवाब)"
         for part in split_text(body, 3800):
-            await self.client.send_message("me", BOT_MARK + " " + part)
+            await self.bot.send_message(self.peer, part)
 
     # ---------- Gemini कॉल ----------
     async def gen(self, contents, use_tools=True, with_system=True):
@@ -1028,12 +1033,12 @@ class Assistant:
     # ---------- आने वाले मैसेज ----------
     async def on_message(self, event):
         try:
-            if event.chat_id != self.me.id:
+            # सिर्फ मालिक का प्राइवेट मैसेज। बाकी सब चुपचाप अनदेखा।
+            if not event.is_private or event.sender_id != self.me.id:
                 return
+            self.peer = event.chat_id
             msg = event.message
             raw = (msg.raw_text or "").strip()
-            if raw.startswith(BOT_MARK):
-                return
         except Exception:  # noqa: BLE001
             return
         async with self.lock:
@@ -1115,27 +1120,47 @@ async def main():
     api_id = int(need("TG_API_ID"))
     api_hash = need("TG_API_HASH")
     session = need("TG_SESSION")
+    bot_token = need("BOT_TOKEN")
     gkey = need("GEMINI_API_KEY")
 
     start_health_server()
 
+    # 1) आपका पर्सनल अकाउंट: असली काम यही करेगा
     client = TelegramClient(
         StringSession(session), api_id, api_hash,
         connection_retries=-1, retry_delay=2, auto_reconnect=True,
     )
     await client.connect()
     if not await client.is_user_authorized():
-        sys.exit("TG_SESSION सही नहीं है या एक्सपायर हो गई। 'python assistant.py login' दोबारा चलाइए।")
+        sys.exit("TG_SESSION सही नहीं है या एक्सपायर हो गई। session दोबारा बनाइए।")
     me = await client.get_me()
-    gclient = genai.Client(api_key=gkey)
-    bot = Assistant(client, gclient, types, me)
-    client.add_event_handler(bot.on_message, events.NewMessage())
-    log.info("चालू: %s | model=%s", utils.get_display_name(me), MODEL)
+
+    # 2) कंट्रोल-बॉट: आप इससे बात करेंगे
+    bot = TelegramClient(
+        StringSession(), api_id, api_hash,
+        connection_retries=-1, retry_delay=2, auto_reconnect=True,
+    )
     try:
-        await bot.say("✅ असिस्टेंट चालू है। यहीं (Saved Messages में) कमांड लिखिए या वॉइस भेजिए। मदद के लिए 'help' लिखिए।")
+        await bot.start(bot_token=bot_token)
     except Exception as e:  # noqa: BLE001
-        log.warning("स्टार्ट मैसेज नहीं गया: %s", e)
-    await client.run_until_disconnected()
+        sys.exit("BOT_TOKEN से बॉट चालू नहीं हुआ (%s: %s)। टोकन जाँचिए।" % (type(e).__name__, str(e)[:150]))
+    bot_me = await bot.get_me()
+
+    gclient = genai.Client(api_key=gkey)
+    assistant = Assistant(client, bot, gclient, types, me)
+    bot.add_event_handler(assistant.on_message, events.NewMessage(incoming=True))
+    log.info(
+        "चालू: खाता=%s | बॉट=@%s | model=%s",
+        utils.get_display_name(me), getattr(bot_me, "username", "?"), MODEL,
+    )
+    # बॉट तब तक पहला मैसेज नहीं भेज सकता जब तक आपने उसमें /start न भेजा हो
+    try:
+        assistant.peer = me.id
+        await assistant.say("✅ असिस्टेंट चालू है। कमांड लिखिए या वॉइस भेजिए। मदद के लिए 'help' लिखिए।")
+    except Exception as e:  # noqa: BLE001
+        assistant.peer = None
+        log.info("स्टार्ट मैसेज नहीं गया (सामान्य है): बॉट में एक बार /start भेजिए। %s", str(e)[:100])
+    await asyncio.gather(client.run_until_disconnected(), bot.run_until_disconnected())
 
 
 if __name__ == "__main__":
